@@ -1,7 +1,10 @@
 LOTERÍA MEXICANA
 
 QUÉ NECESITAS
-- Un servidor con PHP 7.4 o superior. No usa base de datos ni extensiones especiales.
+- Un servidor con PHP 7.4 o superior.
+- Para el marcador usa SQLite (pdo_sqlite, viene en casi todos los hostings).
+  Se crea solo en datos/loteria.sqlite. Si no hay SQLite, el marcador se guarda en el archivo de la sala.
+  Para usar MySQL: corre bd.sql y cambia BD_DSN, BD_USUARIO y BD_CLAVE en api.php.
 
 INSTALAR
 1. Sube todo el contenido de esta carpeta a tu dominio, por ejemplo a public_html/loteria.
@@ -26,7 +29,10 @@ ARCHIVOS
 - estilos.css  colores y acomodo
 - api.php      salas, tablas, cartas y ganador
 - cartas/      las 54 cartas (01.jpg a 54.jpg)
-- datos/       una sala por archivo; se borran solas tras 12 horas sin actividad
+- adornos/     mariachi, iglesia, rosa, cactus, sombrero, flor y sarape
+- bd.sql       tabla del marcador, por si usas MySQL
+- datos/       una sala por archivo; se borran solas tras 12 horas sin actividad.
+               Aquí también vive loteria.sqlite con las victorias.
 
 UN SOLO SERVIDOR
 - Las salas viven en archivos locales. Si usas varias réplicas o contenedores,

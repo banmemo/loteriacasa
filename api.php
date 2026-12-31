@@ -15,6 +15,11 @@ const SEG_RELEVO = 60;        // líder sin señal por este tiempo: otro toma su
 const LETRAS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 const CERROJO = "<?php exit; ?>\n"; // si alguien abre el archivo por web, no se ve nada
 const RITMOS = [0, 4, 6, 9];
+// Base de datos para el marcador. Por defecto SQLite (un archivo, sin instalar nada).
+// Para MySQL: 'mysql:host=localhost;dbname=loteria;charset=utf8mb4' y llena usuario y clave.
+const BD_DSN = 'sqlite:' . CARPETA . '/loteria.sqlite';
+const BD_USUARIO = '';
+const BD_CLAVE = '';
 
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
@@ -29,33 +34,10 @@ class Aviso extends Exception {}
 function falla(string $msg, int $http = 400): void { throw new Aviso($msg, $http); }
 
 // ---------- reglas ----------
-function formas(): array {
-    $linea = [];
-    for ($i = 0; $i < 4; $i++) {
-        $linea[] = [$i * 4, $i * 4 + 1, $i * 4 + 2, $i * 4 + 3];
-        $linea[] = [$i, $i + 4, $i + 8, $i + 12];
-    }
-    return [
-        'linea'    => $linea,
-        'diagonal' => [[0, 5, 10, 15], [3, 6, 9, 12]],
-        'esquinas' => [[0, 3, 12, 15]],
-        'pozo'     => [[5, 6, 9, 10]],
-        'llena'    => [range(0, 15)],
-    ];
-}
-/** Devuelve la forma con la que gana una tabla, contando solo cartas marcadas que ya salieron. */
-function gana(array $tabla, array $marcadas, array $cantadas, array $modos): ?array {
-    $valen = array_flip(array_intersect($marcadas, $cantadas));
-    foreach (formas() as $modo => $patrones) {
-        if (!in_array($modo, $modos, true)) continue;
-        foreach ($patrones as $p) {
-            $cartas = array_map(fn($i) => $tabla[$i], $p);
-            if (count(array_intersect_key(array_flip($cartas), $valen)) === count($p)) {
-                return ['modo' => $modo, 'cartas' => $cartas];
-            }
-        }
-    }
-    return null;
+/** Solo se gana con la tabla llena: las 16 cartas marcadas y ya cantadas. */
+function gana(array $tabla, array $marcadas, array $cantadas): ?array {
+    $valen = array_intersect($marcadas, $cantadas);
+    return count(array_intersect($tabla, $valen)) === 16 ? ['modo' => 'llena', 'cartas' => $tabla] : null;
 }
 function codigo(int $n): string {
     $s = '';
@@ -143,6 +125,48 @@ function creaSala(array $s): string {
     falla('No se pudo crear la sala. Intenta otra vez.', 500);
 }
 
+// ---------- base de datos ----------
+/** Conexión a la base del marcador; null si no hay driver o no se puede abrir. El juego sigue sin ella. */
+function bd(): ?PDO {
+    static $pdo = false;
+    if ($pdo !== false) return $pdo;
+    try {
+        if (strpos(BD_DSN, 'sqlite:') === 0 && !is_dir(CARPETA)) @mkdir(CARPETA, 0770, true);
+        $pdo = new PDO(BD_DSN, BD_USUARIO ?: null, BD_CLAVE ?: null, [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
+        $pdo->exec('CREATE TABLE IF NOT EXISTS victorias (
+            sala CHAR(6) NOT NULL, ronda INT NOT NULL, nombre VARCHAR(24) NOT NULL,
+            cartas VARCHAR(64) NOT NULL, fecha INT NOT NULL, PRIMARY KEY (sala, ronda))');
+    } catch (Throwable $e) {
+        error_log('loteria bd: ' . $e->getMessage());
+        $pdo = null;
+    }
+    return $pdo;
+}
+/** Anota quién ganó la ronda y devuelve el marcador de la sala: [nombre => victorias]. */
+function anotaVictoria(string $cod, array $s, string $nombre, array $cartas): array {
+    $marcador = $s['marcador'] ?? [];
+    if ($pdo = bd()) {
+        try {
+            $pdo->prepare('INSERT INTO victorias (sala, ronda, nombre, cartas, fecha) VALUES (?, ?, ?, ?, ?)')
+                ->execute([$cod, $s['ronda'], $nombre, implode(',', $cartas), time()]);
+            $q = $pdo->prepare('SELECT nombre, COUNT(*) FROM victorias WHERE sala = ? GROUP BY nombre');
+            $q->execute([$cod]);
+            return array_map('intval', $q->fetchAll(PDO::FETCH_KEY_PAIR));
+        } catch (Throwable $e) {
+            error_log('loteria bd: ' . $e->getMessage());
+        }
+    }
+    $marcador[$nombre] = ($marcador[$nombre] ?? 0) + 1; // sin base: se cuenta en el archivo de la sala
+    return $marcador;
+}
+/** Un código de sala se puede repetir días después: lo de la sala vieja no cuenta. */
+function borraVictorias(string $cod): void {
+    if ($pdo = bd()) {
+        try { $pdo->prepare('DELETE FROM victorias WHERE sala = ?')->execute([$cod]); }
+        catch (Throwable $e) { error_log('loteria bd: ' . $e->getMessage()); }
+    }
+}
+
 // ---------- sala ----------
 function jugadorNuevo(string $nombre, string $clave, bool $lider): array {
     return ['n' => $nombre, 'clave' => hash('sha256', $clave), 'lider' => $lider, 'tabla' => null, 'listo' => false,
@@ -171,9 +195,17 @@ function acomoda(array &$s): void {
     if ($lider === null) $s['jugadores'][array_key_first($s['jugadores'])]['lider'] = true;
 }
 function terminaRonda(array &$s): void {
-    $s['estado'] = 'sala'; $s['ritmo'] = 0; $s['cantadas'] = []; $s['ganador'] = null;
+    $s['estado'] = 'sala'; $s['ritmo'] = 0; $s['pausa'] = false; $s['cantadas'] = []; $s['pico'] = []; $s['ganador'] = null;
     foreach ($s['jugadores'] as &$j) { $j['juega'] = $j['viendo'] = $j['listo'] = false; }
     unset($j);
+}
+/** Marcador ordenado: el que más ha ganado primero. */
+function marcador(array $s): array {
+    $m = $s['marcador'] ?? [];
+    arsort($m);
+    $r = [];
+    foreach ($m as $n => $g) $r[] = ['n' => (string)$n, 'g' => $g];
+    return $r;
 }
 /** Lo que ve un jugador. Nunca incluye las tablas de los demás. */
 function vista(string $cod, array $s, string $id): array {
@@ -183,8 +215,9 @@ function vista(string $cod, array $s, string $id): array {
                     'juega' => $j['juega'], 'viendo' => $j['viendo'], 'conectado' => $j['visto'] > time() - SEG_DESCONECTADO];
     }
     $yo = $s['jugadores'][$id];
-    return ['sala' => $cod, 'estado' => $s['estado'], 'ronda' => $s['ronda'], 'cantadas' => $s['cantadas'], 'modos' => $s['modos'],
-            'ritmo' => $s['ritmo'], 'ganador' => $s['ganador'], 'gente' => $gente,
+    return ['sala' => $cod, 'estado' => $s['estado'], 'ronda' => $s['ronda'], 'cantadas' => $s['cantadas'],
+            'fisico' => $s['fisico'] ?? false, 'pico' => (object)($s['pico'] ?? []), 'pausa' => $s['pausa'] ?? false,
+            'ritmo' => $s['ritmo'], 'ganador' => $s['ganador'], 'gente' => $gente, 'marcador' => marcador($s),
             'yo' => ['id' => $id, 'n' => $yo['n'], 'lider' => $yo['lider'], 'tabla' => $yo['tabla'], 'listo' => $yo['listo'],
                      'juega' => $yo['juega'], 'viendo' => $yo['viendo']]];
 }
@@ -197,9 +230,10 @@ function atiende(array $p): array {
         $nombre = nombreValido($p['nombre'] ?? '');
         $id = 'j' . bin2hex(random_bytes(5));
         $clave = bin2hex(random_bytes(16));
-        $s = ['estado' => 'sala', 'ronda' => 0, 'cantadas' => [], 'modos' => ['linea', 'diagonal', 'esquinas', 'pozo'], 'ritmo' => 0,
-              'ultima' => 0, 'ganador' => null, 'usadas' => [], 'jugadores' => [$id => jugadorNuevo($nombre, $clave, true)]];
+        $s = ['estado' => 'sala', 'ronda' => 0, 'cantadas' => [], 'fisico' => false, 'pico' => [], 'pausa' => false, 'ritmo' => 0,
+              'ultima' => 0, 'ganador' => null, 'usadas' => [], 'marcador' => [], 'jugadores' => [$id => jugadorNuevo($nombre, $clave, true)]];
         $cod = creaSala($s);
+        borraVictorias($cod);
         return vista($cod, $s, $id) + ['clave' => $clave];
     }
 
@@ -254,19 +288,17 @@ function atiende(array $p): array {
                 if (!$yo['tabla']) falla('Primero elige tu tabla.');
                 $yo['listo'] = !empty($p['listo']);
                 break;
-            case 'modos':
+            case 'fisico': // true: las cartas se cantan en casa con la baraja de verdad
                 $soloLider();
                 if ($s['estado'] === 'juego') falla('No se puede cambiar durante la partida.');
-                $m = array_values(array_intersect(array_keys(formas()), is_array($p['modos'] ?? null) ? $p['modos'] : []));
-                if (!$m) falla('Deja al menos una forma de ganar.');
-                $s['modos'] = $m;
+                $s['fisico'] = !empty($p['fisico']);
                 break;
             case 'iniciar':
                 $soloLider();
                 if ($s['estado'] === 'juego') break;
                 if (count($s['jugadores']) < 2) falla('Se necesitan al menos dos jugadores.');
                 foreach ($s['jugadores'] as $j) if (!$j['listo'] || !$j['tabla']) falla('Todavía falta que ' . $j['n'] . ' esté listo.');
-                $s['estado'] = 'juego'; $s['ronda']++; $s['cantadas'] = []; $s['ganador'] = null; $s['ritmo'] = 0;
+                $s['estado'] = 'juego'; $s['ronda']++; $s['cantadas'] = []; $s['pico'] = []; $s['ganador'] = null; $s['ritmo'] = 0; $s['pausa'] = false;
                 foreach ($s['jugadores'] as $k => $_) {
                     $s['jugadores'][$k]['juega'] = true;
                     $s['jugadores'][$k]['listo'] = $s['jugadores'][$k]['viendo'] = false;
@@ -274,21 +306,41 @@ function atiende(array $p): array {
                 break;
             case 'sacar':
                 $soloLider();
-                if ($s['estado'] === 'juego') sacaCarta($s);
+                if ($s['estado'] === 'juego' && empty($s['fisico']) && empty($s['pausa'])) sacaCarta($s);
                 break;
             case 'ritmo':
                 $soloLider();
-                if ($s['estado'] === 'juego' && in_array($p['ritmo'] ?? null, RITMOS, true)) {
+                if ($s['estado'] === 'juego' && empty($s['fisico']) && in_array($p['ritmo'] ?? null, RITMOS, true)) {
                     $s['ritmo'] = $p['ritmo'];
+                    $s['pausa'] = false;
                     if ($s['ritmo']) sacaCarta($s);
                 }
                 break;
+            case 'pausa':
+                $soloLider();
+                if ($s['estado'] === 'juego') {
+                    $s['pausa'] = !empty($p['pausa']);
+                    $s['ultima'] = microtime(true); // al seguir, espera el ritmo completo antes de la siguiente
+                }
+                break;
+            case 'pico': // con cartas físicas: alguien marcó una carta y queda anotada para todos
+                if ($s['estado'] !== 'juego' || empty($s['fisico']) || !$yo['juega']) break;
+                $c = $p['carta'] ?? null;
+                if (!is_int($c) || !in_array($c, $yo['tabla'], true)) falla('Esa carta no está en tu tabla.');
+                if (!in_array($c, $s['cantadas'], true)) { $s['cantadas'][] = $c; $s['pico'][$c] = $yo['n']; }
+                break;
             case 'loteria':
                 if ($s['estado'] !== 'juego' || !$yo['juega']) break; // alguien ganó un instante antes
-                $w = gana($yo['tabla'], is_array($p['marcadas'] ?? null) ? array_filter($p['marcadas'], 'is_int') : [], $s['cantadas'], $s['modos']);
-                if (!$w) falla('Aún no completas la lotería.');
-                $s['estado'] = 'fin'; $s['ritmo'] = 0;
+                $m = is_array($p['marcadas'] ?? null) ? array_values(array_filter($p['marcadas'], 'is_int')) : [];
+                // Con cartas físicas el servidor no sabe qué salió: confía en lo que marcó el jugador.
+                $w = gana($yo['tabla'], $m, empty($s['fisico']) ? $s['cantadas'] : $m);
+                if (!$w) falla('Aún no llenas tu tabla.');
+                if (!empty($s['fisico'])) foreach ($m as $c) if (in_array($c, $yo['tabla'], true) && !in_array($c, $s['cantadas'], true)) {
+                    $s['cantadas'][] = $c; $s['pico'][$c] = $yo['n'];
+                }
+                $s['estado'] = 'fin'; $s['ritmo'] = 0; $s['pausa'] = false;
                 $s['ganador'] = ['id' => $id, 'n' => $yo['n']] + $w;
+                $s['marcador'] = anotaVictoria($cod, $s, $yo['n'], $w['cartas']);
                 foreach ($s['jugadores'] as $k => $j) $s['jugadores'][$k]['viendo'] = $j['juega'];
                 break;
             case 'otra':
@@ -311,7 +363,7 @@ function atiende(array $p): array {
                 falla('Acción desconocida.');
         }
         // El ritmo automático lo lleva el servidor: sigue aunque se bloquee el teléfono del líder.
-        if ($s['estado'] === 'juego' && $s['ritmo'] && microtime(true) - $s['ultima'] >= $s['ritmo']) sacaCarta($s);
+        if ($s['estado'] === 'juego' && $s['ritmo'] && empty($s['pausa']) && empty($s['fisico']) && microtime(true) - $s['ultima'] >= $s['ritmo']) sacaCarta($s);
         acomoda($s);
         return vista($cod, $s, $id);
     });
