@@ -1,0 +1,33 @@
+LOTERÍA MEXICANA
+
+QUÉ NECESITAS
+- Un servidor con PHP 7.4 o superior. No usa base de datos ni extensiones especiales.
+
+INSTALAR
+1. Sube todo el contenido de esta carpeta a tu dominio, por ejemplo a public_html/loteria.
+2. Da permiso de escritura a la carpeta "datos" para el usuario de PHP:
+     chown www-data datos && chmod 770 datos
+   En hosting compartido normalmente ya funciona sin hacer nada.
+3. Abre https://tudominio.com/loteria/ y crea una sala.
+
+PROBAR EN TU COMPUTADORA
+     php -S 0.0.0.0:8080
+   Abre http://localhost:8080. Desde los teléfonos de la misma red usa la IP de tu computadora.
+
+SEGURIDAD
+- Usa HTTPS si lo expones a internet.
+- En Apache, datos/.htaccess ya bloquea el acceso. En Nginx agrega:
+     location ^~ /loteria/datos/ { deny all; }
+  También puedes mover la carpeta fuera del sitio: cambia CARPETA en api.php.
+
+ARCHIVOS
+- index.php    la página
+- app.js       lo que hace cada pantalla
+- estilos.css  colores y acomodo
+- api.php      salas, tablas, cartas y ganador
+- cartas/      las 54 cartas (01.jpg a 54.jpg)
+- datos/       una sala por archivo; se borran solas tras 12 horas sin actividad
+
+UN SOLO SERVIDOR
+- Las salas viven en archivos locales. Si usas varias réplicas o contenedores,
+  deja una sola réplica o monta "datos" en un volumen compartido.
